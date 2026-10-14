@@ -497,12 +497,55 @@ async def get_channels(
     return result
 
 @api_router.get("/channels/featured", response_model=List[ChannelResponse])
-async def get_featured_channels():
+async def get_featured_channels(lite: bool = Query(True)):
+    """Top 6 public channels by favorites.
+
+    `lite=true` (default) projects out the huge embedded `videos[]` array and
+    attaches a computed `videos_count` instead, mirroring GET /channels.
+    Result is cached for 30 s.
+    """
+    cache_key = f"channels:featured:{lite}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    projection: dict = {"_id": 0}
+    if lite:
+        projection.update({
+            "id": 1, "name": 1, "thumbnail": 1, "category": 1,
+            "description": 1, "sort_order": 1, "is_public": 1,
+            "is_24_7": 1, "random_play": 1, "use_schedule": 1,
+            "is_live_stream": 1, "live_stream_youtube_id": 1,
+            "favorites_count": 1,
+            "owner_id": 1, "owner_username": 1, "created_at": 1,
+        })
+
     channels = await db.channels.find(
         {"is_public": True},
-        {"_id": 0}
+        projection
     ).sort("favorites_count", -1).limit(6).to_list(6)
-    return serialize_doc(channels)
+
+    if lite:
+        # Attach a videos_count so the UI can show "N videos" without the
+        # full array. Uses a lightweight aggregation on the same query.
+        for ch in channels:
+            # `videos` was projected out; set a stub so ChannelResponse
+            # (which requires `videos: []`) still validates.
+            ch["videos"] = []
+            ch.setdefault("videos_count", 0)
+        ids = [c["id"] for c in channels if c.get("id")]
+        if ids:
+            pipeline = [
+                {"$match": {"id": {"$in": ids}}},
+                {"$project": {"id": 1, "count": {"$size": {"$ifNull": ["$videos", []]}}}},
+            ]
+            counts = {r["id"]: r["count"] async for r in db.channels.aggregate(pipeline)}
+            for ch in channels:
+                ch["videos_count"] = counts.get(ch["id"], 0)
+
+    result = serialize_doc(channels)
+    _cache_set(cache_key, result, ttl=30)
+    return result
 
 @api_router.get("/channels/my", response_model=List[ChannelResponse])
 async def get_my_channels(user: dict = Depends(require_user)):
@@ -1201,8 +1244,33 @@ def convert_to_mp4(input_path: str, output_path: str) -> bool:
             logger.warning(f"ffprobe failed: {e} - skipping conversion")
             return False
         
-        # If already H.264, just remux with faststart
-        if video_codec in ('h264', 'hevc', 'h265'):
+        # Check for VFR and resolution issues that cause freeze/desync
+        needs_reencode = False
+        try:
+            probe2 = subprocess.run(
+                ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                 '-show_entries', 'stream=avg_frame_rate,r_frame_rate,height',
+                 '-of', 'csv=p=0', input_path],
+                capture_output=True, text=True, timeout=30
+            )
+            parts = probe2.stdout.strip().split(',')
+            if len(parts) >= 3:
+                afr, rfr, h = parts[0], parts[1], parts[2]
+                # VFR detection: avg != real frame rate
+                if afr != rfr:
+                    logger.info(f"VFR detected ({afr} vs {rfr}) - will normalize")
+                    needs_reencode = True
+                try:
+                    if int(h) > 1080:
+                        logger.info(f"Resolution {h}p > 1080p - will downscale")
+                        needs_reencode = True
+                except ValueError:
+                    pass
+        except Exception as e:
+            logger.warning(f"VFR check failed: {e}")
+
+        # If already H.264 and no issues, just remux with faststart
+        if video_codec in ('h264', 'hevc', 'h265') and not needs_reencode:
             logger.info("Video is H.264/HEVC - remuxing with faststart")
             result = subprocess.run(
                 ['ffmpeg', '-y', '-i', input_path, '-c', 'copy', '-movflags', '+faststart', output_path],
@@ -1214,6 +1282,10 @@ def convert_to_mp4(input_path: str, output_path: str) -> bool:
             result = subprocess.run(
                 ['ffmpeg', '-y', '-i', input_path,
                  '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                 '-profile:v', 'high', '-level', '4.0',
+                 '-vsync', 'cfr', '-async', '1',
+                 '-g', '60', '-keyint_min', '30',
+                 '-vf', "scale='min(1920,iw)':-2",
                  '-c:a', 'aac', '-b:a', '128k',
                  '-movflags', '+faststart', output_path],
                 capture_output=True, timeout=1800  # 30 min for large files
@@ -1760,6 +1832,8 @@ async def upload_video(
     user: dict = Depends(require_user)
 ):
     """Upload a video file to cloud storage - all video formats, auto-converts to MP4, max 2GB"""
+    if not user.get("is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin access required")
     # Validate file type
     file_ext = Path(file.filename).suffix.lower() if file.filename else ""
     if file_ext not in ALLOWED_VIDEO_EXTENSIONS:
@@ -2517,8 +2591,13 @@ async def assign_commercial_to_channels(
                 f"Dropping {len(dropped)} stale channel IDs from commercial {commercial_id}: {dropped}"
             )
     
-    # If global or no valid channels resolved, treat as global
-    is_global = assignment.is_global or len(valid_channel_ids) == 0
+    # If the caller explicitly assigned channels but none of them exist, fail
+    # loudly instead of silently broadcasting the commercial to every channel.
+    if assignment.channel_ids and not assignment.is_global and len(valid_channel_ids) == 0:
+        raise HTTPException(status_code=400, detail="None of the provided channel IDs exist")
+
+    # If global, or no channels were provided at all, treat as global
+    is_global = assignment.is_global or (len(valid_channel_ids) == 0 and not assignment.channel_ids)
     
     await db.commercials.update_one(
         {"id": commercial_id},
@@ -3412,8 +3491,10 @@ class DeleteVideoByYoutubeId(BaseModel):
     channel_id: str
 
 @api_router.post("/videos/delete-by-youtube-id")
-async def delete_video_by_youtube_id(data: DeleteVideoByYoutubeId):
+async def delete_video_by_youtube_id(data: DeleteVideoByYoutubeId, user: dict = Depends(require_user)):
     """Delete a video from a channel by its YouTube ID (for auto-cleanup of unplayable videos)"""
+    if not user.get("is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin access required")
     channel = await db.channels.find_one({"id": data.channel_id})
     if not channel:
         return {"message": "Channel not found", "deleted": False}
@@ -3856,6 +3937,8 @@ async def upload_image(
     user: dict = Depends(require_user)
 ):
     """Upload an image file to cloud storage - JPEG, PNG, WebP, GIF only, max 10MB"""
+    if not user.get("is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin access required")
     # Validate file type
     if file.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
