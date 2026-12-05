@@ -24,12 +24,14 @@ import {
   ChevronRight,
   Radio,
   Download,
+  Shield,
 } from 'lucide-react';
 
 const navItems = [
   { path: '/', icon: Home, label: 'Home' },
   { path: '/live', icon: Radio, label: 'Live TV' },
   { path: '/schedule', icon: Grid3X3, label: 'TV Guide' },
+  { path: '/privacy', icon: Shield, label: 'Privacy' },
 ];
 
 const Layout = ({ children }) => {
@@ -164,13 +166,6 @@ const Layout = ({ children }) => {
                   <Download size={18} />
                   <span className="hidden lg:inline">Get App</span>
                 </Link>
-                <Button
-                  onClick={() => navigate('/login')}
-                  className="bg-primary hover:bg-primary-hover text-white font-medium px-6"
-                  data-testid="login-btn"
-                >
-                  Admin
-                </Button>
               </div>
             )}
           </div>

@@ -33,6 +33,40 @@ import { toast } from 'sonner';
 import axios from 'axios';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+// ---- AdSense banner (under the Live TV player) ----
+// Publisher ID is real (from AdSense verification). The SLOT is still a
+// placeholder — fill it in from Ads > Ad units once the Display ad unit
+// is created. Until the slot is real the banner renders nothing.
+const ADSENSE_CLIENT = 'ca-pub-1342550857186673';
+const ADSENSE_SLOT = '8609511857';
+const ADSENSE_CONFIGURED =
+  !ADSENSE_CLIENT.includes('XXX') && !ADSENSE_SLOT.includes('XXX');
+
+function AdBanner() {
+  useEffect(() => {
+    if (!ADSENSE_CONFIGURED) return;
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch (_) {}
+  }, []);
+  if (!ADSENSE_CONFIGURED) return null;
+  return (
+    <div
+      className="bg-[#0a0a0f] border-t border-white/10 px-2 py-2 flex justify-center"
+      data-testid="adsense-banner"
+    >
+      <ins
+        className="adsbygoogle"
+        style={{ display: 'block', width: '100%', maxWidth: 970 }}
+        data-ad-client={ADSENSE_CLIENT}
+        data-ad-slot={ADSENSE_SLOT}
+        data-ad-format="auto"
+        data-full-width-responsive="true"
+      />
+    </div>
+  );
+}
+
 
 // YouTube IFrame API ready signal — resolves exactly when `window.YT.Player`
 // is available instead of polling with 100ms setTimeouts. On a cold Fire TV
@@ -451,7 +485,30 @@ const LiveTV = () => {
     return () => clearInterval(trackInterval);
   }, [currentChannel]);
 
-  const loadChannelsAndPlaylists = async () => {
+  // Midnight rollover: the schedule is loaded once on mount and never
+  // refreshed, so a TV left open (or a browser tab restored by the TV)
+  // keeps playing the day it was opened on — at midnight the clock wraps
+  // to 00:00 of that SAME old schedule, i.e. the same shows, every night.
+  // Every 30s, if Eastern today no longer matches the loaded schedule's
+  // date, reload the schedules and stay on the channel being watched.
+  const reloadingForRolloverRef = useRef(false);
+  useEffect(() => {
+    if (!scheduleDate) return;
+    const rolloverInterval = setInterval(() => {
+      if (reloadingForRolloverRef.current) return;
+      const todayEastern = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+      if (todayEastern !== scheduleDate) {
+        reloadingForRolloverRef.current = true;
+        invalidateLiveSchedule();
+        loadChannelsAndPlaylists(currentChannel?.id).finally(() => {
+          reloadingForRolloverRef.current = false;
+        });
+      }
+    }, 30000);
+    return () => clearInterval(rolloverInterval);
+  }, [scheduleDate, currentChannel?.id]);
+
+  const loadChannelsAndPlaylists = async (preserveChannelId) => {
     try {
       setLoading(true);
       setLoadError(null);
@@ -517,11 +574,14 @@ const LiveTV = () => {
       setChannels(channelList);
       
       // Respect ?channel=<id> query param (e.g. coming from TV Guide page).
+      // A midnight-rollover reload passes preserveChannelId so the viewer
+      // stays on the channel they were watching instead of jumping to #1.
       // Fallback to first channel if param is missing or invalid.
       if (channelList.length > 0) {
         const params = new URLSearchParams(window.location.search);
         const wantedId = params.get('channel');
-        const target = wantedId ? channelList.find((c) => c.id === wantedId) : null;
+        const preserved = preserveChannelId ? channelList.find((c) => c.id === preserveChannelId) : null;
+        const target = preserved || (wantedId ? channelList.find((c) => c.id === wantedId) : null);
         selectChannel(target || channelList[0], playlistMap, scheduleMap, Date.now());
       }
     } catch (error) {
@@ -1155,17 +1215,29 @@ const LiveTV = () => {
     const newFailedIds = new Set(failedVideoIds);
     if (currentVideo?.youtube_id) newFailedIds.add(currentVideo.youtube_id);
     
-    // For scheduled channels, use schedule
+    // For scheduled channels, use schedule. Advance to the NEXT slot after
+    // the failed one — the old code took playableSlots[0], i.e. the day's
+    // FIRST video (00:00), so every failed video in the evening bounced
+    // the viewer back to the morning's videos: the "same few videos" loop.
     if (schedule && schedule.length > 0) {
-      const playableSlots = schedule.filter(v => !newFailedIds.has(v.youtube_id));
-      if (playableSlots.length === 0) {
+      const currentSlotIndex = schedule.findIndex(v => v.video_id === currentVideo?.video_id);
+      let nextSlotIndex = currentSlotIndex + 1;
+      while (nextSlotIndex < schedule.length && newFailedIds.has(schedule[nextSlotIndex].youtube_id)) {
+        nextSlotIndex++;
+      }
+      if (nextSlotIndex >= schedule.length) {
+        nextSlotIndex = 0;
+        while (nextSlotIndex < schedule.length && newFailedIds.has(schedule[nextSlotIndex].youtube_id)) {
+          nextSlotIndex++;
+        }
+      }
+      if (nextSlotIndex >= schedule.length) {
         toast.error('No playable videos on this channel');
         return;
       }
-      const nextVideo = playableSlots[0];
-      const actualIndex = schedule.findIndex(v => v.video_id === nextVideo.video_id);
+      const nextVideo = schedule[nextSlotIndex];
       console.log('[SCHEDULED] Skipping to:', nextVideo.title);
-      setCurrentVideoIndex(actualIndex);
+      setCurrentVideoIndex(nextSlotIndex);
       setCurrentVideo(nextVideo);
       setSeekTime(0);
       return;
@@ -2011,7 +2083,7 @@ const LiveTV = () => {
                     autoPlay
                     muted={isMuted}
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     onLoadedData={(e) => { try { e.target.volume = 0.6; } catch (_) {} }}
                     onEnded={handleCommercialEnded}
                     onError={(e) => { console.error('Commercial playback error, holding:', cc?.url, e.target?.error); }}
@@ -2177,7 +2249,7 @@ const LiveTV = () => {
                   return s > 0 ? `${base}#t=${s}` : base;
                 })()}
                 className="w-full h-full object-contain"
-                preload="auto"
+                preload="metadata"
                 autoPlay
                 muted={isMuted}
                 playsInline
@@ -2378,6 +2450,9 @@ const LiveTV = () => {
             </div>
           </div>
         </div>
+
+        {/* AdSense banner - under the player, hidden in fullscreen */}
+        {!isFullscreen && <AdBanner />}
 
         {/* Up Next Section - Responsive */}
         {currentChannel && upcomingVideos.length > 0 && !isCurrentChannelLiveStream && (

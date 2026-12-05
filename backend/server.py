@@ -3844,8 +3844,49 @@ async def update_video_durations(user: dict = Depends(require_user), limit: int 
         "results": results
     }
 
+
+# ===================== PUBLIC-ENDPOINT ABUSE LIMITS =====================
+# The YouTube lookup endpoints and the player duration endpoint are public
+# by design (anonymous viewers use them), so they cannot require a login.
+# Two cheap guards instead:
+#   * YouTube IDs must be exactly 11 chars ([A-Za-z0-9_-]) -- junk never
+#     reaches yt-dlp, and no crafted ID can smuggle anything into a command.
+#   * Each caller IP gets a small budget per minute per endpoint; past it
+#     the endpoint answers 429. In-memory only; each uvicorn worker keeps
+#     its own counters, which is fine for abuse limiting. The real client
+#     IP comes from X-Forwarded-For (the app sits behind a proxy), falling
+#     back to the direct peer address.
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_RATE_LIMITS: dict = {}
+_RATE_LIMIT_WINDOW = 60.0
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    if request.client:
+        return request.client.host
+    return "unknown"
+
+
+def _require_valid_youtube_id(youtube_id: str) -> None:
+    if not youtube_id or not _YT_ID_RE.match(youtube_id):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+
+
+def _check_rate_limit(request: Request, tag: str, limit: int) -> None:
+    now = _time_mod.time()
+    key = (_client_ip(request), tag)
+    hits = [t for t in _RATE_LIMITS.get(key, []) if now - t < _RATE_LIMIT_WINDOW]
+    if len(hits) >= limit:
+        raise HTTPException(status_code=429, detail="Too many requests, slow down")
+    hits.append(now)
+    _RATE_LIMITS[key] = hits
+
 @api_router.post("/videos/update-duration")
 async def update_video_duration_by_youtube_id(
+    request: Request,
     channel_id: str,
     youtube_id: str,
     duration: int,
@@ -3859,7 +3900,9 @@ async def update_video_duration_by_youtube_id(
     Schedule regeneration, when required, now runs as a background task so it
     never blocks the response.
     """
-    if duration <= 0:
+    _check_rate_limit(request, "update-duration", 10)
+    _require_valid_youtube_id(youtube_id)
+    if duration <= 0 or duration > 43200:
         return {"updated": False, "reason": "invalid_duration"}
 
     # Grab just the current duration to decide if the change is significant
@@ -4137,8 +4180,10 @@ def get_direct_video_url(youtube_id: str, use_cookies: bool = True) -> Optional[
     return None
 
 @api_router.get("/youtube/check/{youtube_id}")
-async def check_youtube_video(youtube_id: str):
+async def check_youtube_video(request: Request, youtube_id: str):
     """Check if a YouTube video is playable and if it's age-restricted"""
+    _check_rate_limit(request, "youtube-check", 20)
+    _require_valid_youtube_id(youtube_id)
     info = get_video_info_with_ytdlp(youtube_id, use_cookies=False)
     
     if info is None:
@@ -4172,8 +4217,10 @@ async def check_youtube_video(youtube_id: str):
     }
 
 @api_router.get("/youtube/stream/{youtube_id}")
-async def stream_youtube_video(youtube_id: str):
+async def stream_youtube_video(request: Request, youtube_id: str):
     """Get direct stream URL for age-restricted videos (uses cookies)"""
+    _check_rate_limit(request, "youtube-stream", 20)
+    _require_valid_youtube_id(youtube_id)
     # First check if cookies are available
     if not COOKIES_FILE.exists():
         raise HTTPException(
@@ -4191,8 +4238,10 @@ async def stream_youtube_video(youtube_id: str):
     return RedirectResponse(url=video_url, status_code=302)
 
 @api_router.get("/youtube/stream-info/{youtube_id}")
-async def get_stream_info(youtube_id: str):
+async def get_stream_info(request: Request, youtube_id: str):
     """Get stream URL info for a YouTube video"""
+    _check_rate_limit(request, "youtube-stream-info", 20)
+    _require_valid_youtube_id(youtube_id)
     has_cookies = COOKIES_FILE.exists()
     
     # Try without cookies first
@@ -4770,8 +4819,10 @@ async def get_tv_guide():
 # ===================== SEED DATA =====================
 
 @api_router.post("/seed")
-async def seed_data():
+async def seed_data(user: dict = Depends(require_user)):
     """Seed admin user and sample channels"""
+    if not user.get("is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin only")
     # Create or update admin user
     admin_user = await db.users.find_one({"email": ADMIN_EMAIL})
     if not admin_user:
@@ -5700,6 +5751,35 @@ async def get_channel_schedule_today(channel_id: str, user: dict = Depends(requi
     return schedule
 
 # Public endpoint for Live TV - no auth required
+# Set of "channel_id:date" keys with a background schedule regen already in
+# flight. Prevents the midnight rollover from kicking off duplicate
+# generation tasks for the same channel.
+_regen_inflight: set = set()
+
+
+def _kickoff_bg_regen(channel: dict, date: str):
+    """Fire-and-forget: regenerate a channel's schedule in the background."""
+    key = f"{channel.get('id', '')}:{date}"
+    if key in _regen_inflight:
+        return
+    _regen_inflight.add(key)
+    asyncio.create_task(_regen_schedule_bg(channel, date, key))
+
+
+async def _regen_schedule_bg(channel: dict, date: str, key: str):
+    """Background worker: generate + store a channel's schedule for `date`.
+
+    get_or_create_schedule is idempotent, so concurrent callers are harmless.
+    """
+    try:
+        await get_or_create_schedule(channel, date)
+        logger.info(f"[schedule/live] background regen done for {channel.get('name')} ({date})")
+    except Exception as e:
+        logger.warning(f"[schedule/live] background regen failed for {channel.get('name')}: {e}")
+    finally:
+        _regen_inflight.discard(key)
+
+
 @api_router.get("/schedule/live")
 async def get_live_schedules():
     """Get 24-hour schedules for all public channels (for Live TV).
@@ -5763,13 +5843,41 @@ async def get_live_schedules():
         else:
             missing_channels.append(channel)
 
-    # Only the channels missing a schedule for today go through the
-    # (expensive) generator — usually 0-3 on a warm day.
+    # Midnight-rollover path: channels missing today's schedule are served
+    # YESTERDAY's schedule immediately (flagged stale) while today's real
+    # schedule regenerates in the background. The endpoint never blocks on
+    # generation, so the Fire TV client never hits its 30s timeout.
+    yesterday = (datetime.now(EASTERN_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
     for channel in missing_channels:
+        cid = channel.get("id", "")
+        stale_doc = None
         try:
-            schedules.append(await get_or_create_schedule(channel, today))
+            stale_doc = await db.schedules.find_one(
+                {"channel_id": cid, "schedule_date": yesterday},
+                {"_id": 0},
+            )
         except Exception as e:
-            logger.warning(f"[schedule/live] generation failed for {channel.get('name')}: {e}")
+            logger.warning(f"[schedule/live] stale lookup failed for {channel.get('name')}: {e}")
+        if stale_doc:
+            # Serve a copy of yesterday's schedule, rewritten as today's.
+            served = dict(stale_doc)
+            served["schedule_date"] = today
+            served["stale"] = True
+            served["channel_thumbnail"] = channel.get("thumbnail")
+            served["channel_name"] = channel.get("name")
+            served["unique_video_count"] = len(channel.get("videos", []))
+            served["use_schedule"] = channel.get("use_schedule", False)
+            served["is_live_stream"] = channel.get("is_live_stream", False)
+            served["live_stream_youtube_id"] = channel.get("live_stream_youtube_id")
+            schedules.append(served)
+            # Regenerate today's real schedule in the background (deduped).
+            _kickoff_bg_regen(channel, today)
+        else:
+            # Brand-new channel with no history — last resort: generate inline.
+            try:
+                schedules.append(await get_or_create_schedule(channel, today))
+            except Exception as e:
+                logger.warning(f"[schedule/live] generation failed for {channel.get('name')}: {e}")
 
     result = {"date": today, "timezone": "America/New_York", "schedules": schedules}
     _cache_set("schedule:live", result, ttl=30)
@@ -6550,6 +6658,54 @@ app.add_middleware(
 # schedule pre-generation, etc.) is dispatched as an `asyncio.create_task` and
 # runs concurrently after the server is already accepting traffic.
 
+async def _nightly_schedule_prewarm():
+    """Generate tomorrow's schedules every night at 23:00 ET so the midnight
+    rollover never finds an empty schedule cache. Runs forever; all errors
+    are logged and swallowed. Yields between channels so request handling is
+    never blocked.
+    """
+    while True:
+        try:
+            # Sleep until 23:00 ET tonight (or tomorrow night if past 23:00).
+            now = datetime.now(EASTERN_TZ)
+            target = now.replace(hour=23, minute=0, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            wait_s = (target - now).total_seconds()
+            logger.info(f"[prewarm] sleeping {wait_s/3600:.1f}h until 23:00 ET")
+            await asyncio.sleep(wait_s)
+
+            tomorrow = (datetime.now(EASTERN_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
+            channels = await db.channels.find(
+                {"is_public": True},
+                {"_id": 0},
+            ).to_list(length=None)
+
+            done = 0
+            total = 0
+            for channel in channels:
+                if not channel.get("videos"):
+                    continue
+                if channel.get("is_live_stream") and channel.get("live_stream_youtube_id"):
+                    continue
+                total += 1
+                try:
+                    # Idempotent: skips channels that already have tomorrow's schedule.
+                    await get_or_create_schedule(channel, tomorrow)
+                    done += 1
+                except Exception as e:
+                    logger.warning(f"[prewarm] failed for {channel.get('name')}: {e}")
+                # Yield so the event loop can serve requests between generations.
+                await asyncio.sleep(0)
+            logger.info(f"[prewarm] pre-warmed {done}/{total} channel schedules for {tomorrow}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[prewarm] loop error (non-fatal): {e}")
+            # Back off before retrying so a persistent failure doesn't spin.
+            await asyncio.sleep(300)
+
+
 async def _startup_warmup():
     """Background warmup — runs AFTER the server is bound. Never awaited from
     the startup path. Failures are logged and swallowed; they must not affect
@@ -6606,6 +6762,7 @@ async def _kickoff_background_warmup():
     """
     try:
         asyncio.create_task(_startup_warmup())
+        asyncio.create_task(_nightly_schedule_prewarm())
     except Exception as e:
         # Even task-creation failures must not block startup.
         logger.warning(f"[startup] could not schedule warmup task: {e}")
